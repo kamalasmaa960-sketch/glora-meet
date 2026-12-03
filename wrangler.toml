@@ -5,4 +5,4 @@ compatibility_date = "2025-01-01"
 [[d1_databases]]
 binding = "DB"
 database_name = "glora-meet-db"
-database_id = "PUT_DATABASE_ID_HERE"
+database_id = "a58c348d-d68a-4b49-a801-f6a8e91dfc4e"
