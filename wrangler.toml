@@ -1,0 +1,8 @@
+name = "glora-meet"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "glora-meet-db"
+database_id = "PUT_DATABASE_ID_HERE"
