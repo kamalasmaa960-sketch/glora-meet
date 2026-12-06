@@ -41,6 +41,12 @@ async function getSubscriber(req, env) {
 function esc(s) {
   return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
+// بيانات الإشارات بتتخزن في D1 كنص JSON، فلازم تترجع ككائن للعميل
+function safeJson(t) {
+  if (t == null) return null;
+  if (typeof t !== 'string') return t;
+  try { return JSON.parse(t); } catch (e) { return null; }
+}
 
 const CSS = '*{box-sizing:border-box;margin:0;padding:0}'
   + 'body{font-family:Cairo,sans-serif;background:linear-gradient(160deg,#1a0b2e 0%,#2d1b4e 55%,#1a0b2e 100%);color:#fff;min-height:100vh}'
@@ -132,6 +138,7 @@ function roomPage(code, siteName, benefits) {
       <button class="btn2" style="padding:6px 12px;font-size:13px" onclick="copyLink()">📋 نسخ اللينك</button>
       <span id="pcount" class="badge b-ok"></span>
       <span id="timeLeft" class="badge b-pend" style="display:none"></span>
+      <span id="mediaWarn" class="badge b-no" style="display:none"></span>
     </div>
     <div id="grid"></div>
     <div id="ctrl">
@@ -185,6 +192,7 @@ function roomPage(code, siteName, benefits) {
   .tile video{width:100%;height:100%;object-fit:cover}
   .tile.me video{transform:scaleX(-1)}
   .tile .lbl{position:absolute;bottom:6px;right:8px;background:rgba(0,0,0,.55);padding:2px 10px;border-radius:10px;font-size:12px}
+  .tile .tap{position:absolute;bottom:6px;left:8px;background:rgba(233,196,106,.95);color:#23103f;padding:3px 10px;border-radius:10px;font-size:12px;font-weight:700;cursor:pointer}
   .tile .shr{position:absolute;top:6px;right:8px;background:rgba(244,162,97,.85);color:#23103f;padding:2px 8px;border-radius:10px;font-size:11px;font-weight:700}
   #ctrl{position:sticky;bottom:10px;display:flex;gap:8px;justify-content:center;flex-wrap:wrap;background:rgba(26,11,46,.92);padding:12px;border-radius:16px;margin-top:14px;border:1px solid rgba(233,196,106,.25)}
   #ctrl button{font-size:18px;padding:10px 14px}
@@ -251,7 +259,7 @@ function roomPage(code, siteName, benefits) {
       const r=await fetch('/api/room/'+CODE+'/join',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:name,peer:peer})});
       const d=await r.json();
       if(!r.ok){jerr(d.error||'حصل خطأ');return}
-      myId=d.peer;isHost=d.is_host;wbOn=d.whiteboard;calcOn=!!d.calc;myName=d.name;
+      myId=d.peer;isHost=d.is_host;wbOn=d.whiteboard;calcOn=!!d.calc;myName=d.name;sigSince=d.sig_max||0;
       maxMin=d.max_minutes||0;roomStart=d.created_at?Date.parse(d.created_at.replace(' ','T')+'Z'):Date.now();
       if(maxMin>0){document.getElementById('timeLeft').style.display='';tickClock();setInterval(tickClock,15000);}
       document.getElementById('prejoin').style.display='none';
@@ -265,12 +273,23 @@ function roomPage(code, siteName, benefits) {
     }catch(e){jerr('مفيش اتصال، جرب تاني');}
   }
   async function startMedia(){
-    try{localStream=await navigator.mediaDevices.getUserMedia({video:{width:{ideal:1280}},audio:true});}
+    try{localStream=await navigator.mediaDevices.getUserMedia({video:{width:{ideal:1280}},audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}});}
     catch(e){
       try{localStream=await navigator.mediaDevices.getUserMedia({audio:true});}
-      catch(e2){localStream=new MediaStream();alert('مش قادرين نوصل للكاميرا أو المايك — هتقدر تسمع وتشوف بس.');}
+      catch(e2){
+        try{localStream=await navigator.mediaDevices.getUserMedia({video:true});}
+        catch(e3){localStream=new MediaStream();}
+      }
     }
-    addTile('me',myName+' (أنت)',localStream,true);
+    const hasA=!!localStream.getAudioTracks().length, hasV=!!localStream.getVideoTracks().length;
+    addTile('me',myName+' (أنت)'+(hasV?'':' — الكاميرا مقفولة'),localStream,true);
+    if(!hasA){
+      document.getElementById('bMic').className='off';
+      const w=document.getElementById('mediaWarn');
+      w.style.display='';w.textContent='🎙️ المايك مش متاح — اسمعي بس';
+    }else if(!hasV){
+      document.getElementById('bCam').className='off';
+    }
   }
   function addTile(id,name,stream,me){
     if(document.getElementById('t-'+id))return;
@@ -296,49 +315,152 @@ function roomPage(code, siteName, benefits) {
     {urls:'turn:openrelay.metered.ca:443',username:'openrelayproject',credential:'openrelayproject'},
     {urls:'turn:openrelay.metered.ca:443?transport=tcp',username:'openrelayproject',credential:'openrelayproject'}
   ]};
+  const remoteStreams={}, present={};
+  function cssId(id){return (window.CSS&&CSS.escape)?CSS.escape(String(id)):String(id).replace(/([^\w-])/g,'\\$1');}
+  function descOut(d){return d?(d.toJSON?d.toJSON():{type:d.type,sdp:d.sdp}):null;}
+  function candOut(c){return c?(c.toJSON?c.toJSON():c):null;}
   function sendSignal(to,type,data){
     fetch('/api/room/'+CODE+'/signal',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({peer:myId,to:to,type:type,data:data})}).catch(()=>{});
   }
+  function peerStream(id){ if(!remoteStreams[id])remoteStreams[id]=new MediaStream(); return remoteStreams[id]; }
+  function hideTap(id){
+    const t=document.getElementById('t-'+cssId(id)); if(!t)return;
+    const b=t.querySelector('.tap'); if(b)b.style.display='none';
+  }
+  function showTap(id){
+    const t=document.getElementById('t-'+cssId(id)); if(!t)return;
+    let b=t.querySelector('.tap');
+    if(!b){
+      b=document.createElement('div');b.className='tap';b.textContent='🔊 اضغطي للصوت';
+      b.onclick=(ev)=>{
+        ev.stopPropagation();
+        const v=t.querySelector('video');
+        if(v){v.muted=false;const p=v.play();if(p&&p.catch)p.catch(()=>{});}
+        b.style.display='none';
+      };
+      t.appendChild(b);
+    }
+    b.style.display='';
+  }
+  // الصورة تبدأ مكتومة عشان تظهر على طول، وبعدين نحاول نشغل الصوت
+  function playRemote(id,v){
+    v.muted=true;
+    const p=v.play&&v.play();
+    if(!p||!p.then){v.muted=false;return;}
+    p.then(()=>{
+      v.muted=false;
+      const p2=v.play&&v.play();
+      if(p2&&p2.then){
+        p2.then(()=>hideTap(id)).catch(()=>{v.muted=true;const p3=v.play&&v.play();if(p3&&p3.catch)p3.catch(()=>{});showTap(id);});
+      }else{hideTap(id);}
+    }).catch(()=>{showTap(id);});
+  }
+  function attachRemote(id,force){
+    const v=document.querySelector('#t-'+cssId(id)+' video');
+    if(!v)return;
+    const s=peerStream(id);
+    if(force){v.srcObject=null;}
+    if(v.srcObject!==s)v.srcObject=s;
+    playRemote(id,v);
+  }
   function ensurePeer(remoteId,remoteName){
     if(pcs[remoteId])return pcs[remoteId];
-    names[remoteId]=remoteName;
-    const polite=myId<remoteId;
+    names[remoteId]=remoteName||names[remoteId]||'';
+    // طرف واحد بس هو اللي يبدأ العرض، فمفيش تعارض عروض بين الاتنين
+    const polite=String(myId)<String(remoteId);
+    const initiator=polite;
     const pc=new RTCPeerConnection(RTC_CFG);
-    const st={pc:pc,makingOffer:false,ignoreOffer:false,polite:polite};
+    const st={pc:pc,polite:polite,initiator:initiator,makingOffer:false,ignoreOffer:false,queue:[]};
     pcs[remoteId]=st;
-    if(localStream)localStream.getTracks().forEach(t=>pc.addTrack(t,localStream));
+    if(initiator){
+      // ممر صوت وممر فيديو دائمين، فالصوت بيتبعت حتى لو الكاميرا اتقفلت
+      try{
+        st.aTrans=pc.addTransceiver('audio',{direction:'sendrecv'});
+        st.vTrans=pc.addTransceiver('video',{direction:'sendrecv'});
+        if(localStream){
+          const a=localStream.getAudioTracks()[0], v=localStream.getVideoTracks()[0];
+          if(a){const p1=st.aTrans.sender.replaceTrack(a);if(p1&&p1.catch)p1.catch(()=>{});}
+          if(v){const p2=st.vTrans.sender.replaceTrack(v);if(p2&&p2.catch)p2.catch(()=>{});}
+        }
+      }catch(e){ if(localStream)localStream.getTracks().forEach(t=>{try{pc.addTrack(t,localStream);}catch(e2){}}); }
+    }
     pc.onnegotiationneeded=async()=>{
-      try{st.makingOffer=true;await pc.setLocalDescription();sendSignal(remoteId,'desc',pc.localDescription);}
-      catch(e){}finally{st.makingOffer=false;}
+      try{
+        st.makingOffer=true;
+        const offer=await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        sendSignal(remoteId,'desc',descOut(pc.localDescription));
+      }catch(e){console.warn('negotiation',e);}
+      finally{st.makingOffer=false;}
     };
-    pc.onicecandidate=e=>{if(e.candidate)sendSignal(remoteId,'ice',e.candidate);};
+    pc.onicecandidate=e=>{if(e.candidate)sendSignal(remoteId,'ice',candOut(e.candidate));};
     pc.ontrack=e=>{
-      const v=document.querySelector('#t-'+CSS.escape(remoteId)+' video');
-      if(v)v.srcObject=e.streams[0];
+      const s=peerStream(remoteId);
+      const isNew=!s.getTracks().some(t=>t.id===e.track.id);
+      if(isNew)s.addTrack(e.track);
+      e.track.onunmute=()=>attachRemote(remoteId,true);
+      attachRemote(remoteId,isNew&&e.track.kind==='audio');
     };
-    addTile(remoteId,remoteName,null,false);
+    pc.onconnectionstatechange=()=>{
+      if(pc.connectionState==='failed'){
+        try{pc.restartIce();}catch(e){}
+        st.makingOffer=false;
+        try{pc.onnegotiationneeded();}catch(e){}
+      }
+    };
+    addTile(remoteId,names[remoteId],null,false);
     return st;
   }
+  async function flushIce(st){
+    const q=st.queue; st.queue=[];
+    for(const c of q){ try{await st.pc.addIceCandidate(c);}catch(e){} }
+  }
   async function handleSignal(sig){
-    if(sig.to!==myId)return;
+    if(sig.to&&sig.to!==myId)return;
+    if(sig.from===myId)return;
+    if(!present[sig.from])return;             // إشارة من شخص مش موجود في الغرفة
+    let data=sig.data;
+    if(typeof data==='string'){ try{data=JSON.parse(data);}catch(e){return;} }
+    if(!data)return;
     const st=ensurePeer(sig.from,names[sig.from]||'');
     const pc=st.pc;
     if(sig.type==='desc'){
-      const desc=sig.data;
-      const collision=desc.type==='offer'&&(st.makingOffer||pc.signalingState!=='stable');
+      const desc=data;
+      if(!desc.type||!desc.sdp)return;
+      const readyForOffer=!st.makingOffer&&(pc.signalingState==='stable'||pc.signalingState==='have-remote-offer');
+      const collision=desc.type==='offer'&&!readyForOffer;
       st.ignoreOffer=!st.polite&&collision;
       if(st.ignoreOffer)return;
+      if(collision){ try{await pc.setRemoteDescription({type:'rollback'});}catch(e){} }
       try{
         await pc.setRemoteDescription(desc);
-        if(desc.type==='offer'){await pc.setLocalDescription();sendSignal(sig.from,'desc',pc.localDescription);}
-      }catch(e){}
+        await flushIce(st);
+        if(desc.type==='offer'){
+          // نحط صوتنا وصورتنا على الممرات اللي جت في العرض قبل ما نرد
+          if(localStream){
+            pc.getTransceivers().forEach(tr=>{
+              const kind=tr.receiver.track.kind;
+              const t=localStream.getTracks().find(x=>x.kind===kind);
+              if(!t)return;
+              try{tr.direction='sendrecv';}catch(e){}
+              const pr=tr.sender.replaceTrack(t);
+              if(pr&&pr.catch)pr.catch(()=>{});
+              if(kind==='video')st.vTrans=tr; else st.aTrans=tr;
+            });
+          }
+          const ans=await pc.createAnswer();
+          await pc.setLocalDescription(ans);
+          sendSignal(sig.from,'desc',descOut(pc.localDescription));
+        }
+      }catch(e){console.warn('sdp',desc.type,pc.signalingState,e);}
     }else if(sig.type==='ice'){
-      try{await pc.addIceCandidate(sig.data);}catch(e){}
+      if(!pc.remoteDescription){st.queue.push(data);return;}
+      try{await pc.addIceCandidate(data);}catch(e){}
     }
   }
   function dropPeer(id){
     if(pcs[id]){try{pcs[id].pc.close();}catch(e){}delete pcs[id];}
-    delete names[id];removeTile(id);
+    delete names[id];delete remoteStreams[id];delete present[id];removeTile(id);
   }
 
   // ---------- الاستطلاع ----------
@@ -351,10 +473,13 @@ function roomPage(code, siteName, benefits) {
       if(d.closed)return showEnded();
       document.getElementById('pcount').textContent=d.participants.length+' في الاجتماع';
       const seen={};
+      Object.keys(present).forEach(k=>delete present[k]);
       d.participants.forEach(p=>{
         if(p.id===myId)return;
-        seen[p.id]=1;
+        seen[p.id]=1;present[p.id]=1;
         if(!pcs[p.id])ensurePeer(p.id,p.name);
+        const t=document.getElementById('t-'+cssId(p.id));
+        if(t){const l=t.querySelector('.lbl');if(l&&p.name)l.textContent=p.name;}
         const s=document.getElementById('shr-'+p.id);
         if(s)s.style.display=p.sharing?'':'none';
       });
@@ -398,8 +523,8 @@ function roomPage(code, siteName, benefits) {
       const track=screenStream.getVideoTracks()[0];
       track.onended=stopShare;
       Object.values(pcs).forEach(st=>{
-        const sender=st.pc.getSenders().find(s=>s.track&&s.track.kind==='video');
-        if(sender)sender.replaceTrack(track);
+        const sender=(st.vTrans&&st.vTrans.sender)||st.pc.getSenders().find(s=>s.track&&s.track.kind==='video');
+        if(sender){const p=sender.replaceTrack(track);if(p&&p.catch)p.catch(()=>{});}
       });
       const meV=document.querySelector('#t-me video');if(meV)meV.srcObject=screenStream;
       sharing=true;document.getElementById('bShare').className='off';
@@ -410,8 +535,8 @@ function roomPage(code, siteName, benefits) {
     if(!sharing)return;
     const track=localStream&&localStream.getVideoTracks()[0];
     Object.values(pcs).forEach(st=>{
-      const sender=st.pc.getSenders().find(s=>s.track&&s.track.kind==='video');
-      if(sender&&track)sender.replaceTrack(track);
+      const sender=(st.vTrans&&st.vTrans.sender)||st.pc.getSenders().find(s=>s.track&&s.track.kind==='video');
+      if(sender&&track){const p=sender.replaceTrack(track);if(p&&p.catch)p.catch(()=>{});}
     });
     if(screenStream)screenStream.getTracks().forEach(t=>t.stop());
     screenStream=null;sharing=false;
@@ -509,6 +634,12 @@ function roomPage(code, siteName, benefits) {
   }
 
   // ---------- البداية ----------
+  document.addEventListener('click',function(){
+    document.querySelectorAll('#grid .tile:not(.me) video').forEach(function(v){
+      if(v.muted){v.muted=false;const p=v.play();if(p&&p.catch)p.catch(function(){v.muted=true;});}
+    });
+    document.querySelectorAll('#grid .tap').forEach(function(b){b.style.display='none';});
+  });
   window.addEventListener('beforeunload',()=>{if(myId)navigator.sendBeacon&&navigator.sendBeacon('/api/room/'+CODE+'/leave',new Blob([JSON.stringify({peer:myId})],{type:'application/json'}));});
   if(myId){doJoin('',myId);}
   </scr` + `ipt>`;
@@ -652,9 +783,14 @@ function adminRooms(rows) {
 }
 // ==================== API ====================
 async function readBody(req) {
-  try { return await req.json(); } catch (e) {
-    try { const t = await req.text(); const o = {}; new URLSearchParams(t).forEach((v, k) => o[k] = v); return o; } catch (e2) { return {}; }
-  }
+  // نقرا الجسم مرة واحدة بس: req.json() لو فشل بيستهلك الجسم فالفورم مايوصلش
+  let t = '';
+  try { t = await req.text(); } catch (e) { return {}; }
+  if (!t) return {};
+  try { const o = JSON.parse(t); if (o && typeof o === 'object') return o; } catch (e) {}
+  const o = {};
+  try { new URLSearchParams(t).forEach((v, k) => o[k] = v); } catch (e2) {}
+  return o;
 }
 const STALE_MS = 60000;
 
@@ -683,6 +819,8 @@ async function apiJoin(req, env, code) {
   const room = await env.DB.prepare('SELECT * FROM rooms WHERE code=?').bind(code).first();
   if (!room) return jsonRes({ error: 'الغرفة دي مش موجودة. اتأكد من الكود.' }, 404);
   if (room.closed) return jsonRes({ error: 'الاجتماع ده انتهى.' }, 410);
+  const mxRow = await env.DB.prepare('SELECT COALESCE(MAX(id),0) m FROM signals WHERE room_code=?').bind(code).first();
+  const sigMax = mxRow ? (mxRow.m || 0) : 0;
   if (room.max_minutes > 0) {
     const ageMin = (Date.now() - Date.parse(room.created_at.replace(' ', 'T') + 'Z')) / 60000;
     if (ageMin >= room.max_minutes) {
@@ -695,7 +833,7 @@ async function apiJoin(req, env, code) {
     if (p) {
       const nm = (b.name || '').trim().slice(0, 40) || p.name;
       await env.DB.prepare('UPDATE participants SET name=?, last_seen=? WHERE room_code=? AND peer_id=?').bind(nm, Date.now(), code, b.peer).run();
-      return jsonRes({ peer: b.peer, name: nm, is_host: !!p.is_host, whiteboard: !!room.whiteboard_enabled, calc: !!room.calc_enabled, title: room.title, max: room.max_participants, max_minutes: room.max_minutes, created_at: room.created_at });
+      return jsonRes({ peer: b.peer, name: nm, is_host: !!p.is_host, whiteboard: !!room.whiteboard_enabled, calc: !!room.calc_enabled, title: room.title, max: room.max_participants, max_minutes: room.max_minutes, created_at: room.created_at, sig_max: sigMax });
     }
   }
   const name = (b.name || '').trim().slice(0, 40) || 'ضيف';
@@ -704,7 +842,7 @@ async function apiJoin(req, env, code) {
   const peer = randToken(16);
   await env.DB.prepare('INSERT INTO participants (room_code, peer_id, name, is_host, last_seen) VALUES (?,?,?,0,?)')
     .bind(code, peer, name, Date.now()).run();
-  return jsonRes({ peer: peer, name: name, is_host: false, whiteboard: !!room.whiteboard_enabled, calc: !!room.calc_enabled, title: room.title, max: room.max_participants, max_minutes: room.max_minutes, created_at: room.created_at });
+  return jsonRes({ peer: peer, name: name, is_host: false, whiteboard: !!room.whiteboard_enabled, calc: !!room.calc_enabled, title: room.title, max: room.max_participants, max_minutes: room.max_minutes, created_at: room.created_at, sig_max: sigMax });
 }
 async function apiSimple(req, env, code, kind) {
   const b = await readBody(req);
@@ -820,11 +958,17 @@ async function apiAdminSettings(req, env) {
 }
 async function apiAdminPassword(req, env) {
   const b = await readBody(req);
-  const adm = await env.DB.prepare('SELECT * FROM admins LIMIT 1').first();
-  const h = await hashPw(String(b.old || ''), adm.salt);
-  if (h !== adm.pass_hash || String(b.newp || '').length < 4) return Response.redirect(new URL('/admin/settings?err=1', req.url), 303);
+  const rows = await env.DB.prepare('SELECT * FROM admins').all();
+  const list = rows.results || [];
+  const oldPw = String(b.old || '');
+  let okRow = null;
+  for (const r of list) {
+    if ((await hashPw(oldPw, r.salt)) === r.pass_hash) { okRow = r; break; }
+  }
+  if (!okRow || String(b.newp || '').length < 4) return Response.redirect(new URL('/admin/settings?err=1', req.url), 303);
   const salt = randToken(12);
-  await env.DB.prepare('UPDATE admins SET pass_hash=?, salt=? WHERE id=?').bind(await hashPw(String(b.newp), salt), salt, adm.id).run();
+  // بنغيّر الرمز لكل صفوف الإدارة، فمفيش صف قديم بيفضل برمز قديم
+  await env.DB.prepare('UPDATE admins SET pass_hash=?, salt=?').bind(await hashPw(String(b.newp), salt), salt).run();
   return Response.redirect(new URL('/admin/settings?ok=1', req.url), 303);
 }
 
@@ -953,10 +1097,13 @@ async function apiPoll(req, env, code) {
   writes.push(env.DB.prepare('DELETE FROM participants WHERE room_code=? AND last_seen<?').bind(code, Date.now() - STALE_MS));
   writes.push(env.DB.prepare("DELETE FROM signals WHERE room_code=? AND created_at < datetime('now','-30 minutes')").bind(code));
   await env.DB.batch(writes);
+  // الإشارات بتتقرا الأول وبعدها المشاركين: صف المشارك بيتضاف قبل الإشارة دايماً،
+  // فالترتيب ده يضمن إن أي إشارة راجعة صاحبها موجود في نفس الرد
+  const signals = await env.DB.prepare('SELECT id, from_peer "from", to_peer "to", type, data FROM signals WHERE room_code=? AND id>? AND to_peer=? ORDER BY id LIMIT 200').bind(code, sig, peer).all();
+  const sigOut = signals.results.map(s => ({ id: s.id, from: s.from, to: s.to, type: s.type, data: safeJson(s.data) }));
   const parts = await env.DB.prepare('SELECT peer_id id, name, is_host host, sharing FROM participants WHERE room_code=?').bind(code).all();
-  const signals = await env.DB.prepare('SELECT id, from_peer "from", to_peer "to", type, data FROM signals WHERE room_code=? AND id>? ORDER BY id LIMIT 200').bind(code, sig).all();
   const chats = await env.DB.prepare('SELECT id, peer_id peer, name, text FROM chat WHERE room_code=? AND id>? ORDER BY id LIMIT 200').bind(code, chat).all();
   const strokes = await env.DB.prepare('SELECT id, data FROM strokes WHERE room_code=? AND id>? ORDER BY id LIMIT 500').bind(code, strk).all();
   const strkOut = strokes.results.map(s => ({ id: s.id, data: JSON.parse(s.data) }));
-  return jsonRes({ participants: parts.results, signals: signals.results, chat: chats.results, strokes: strkOut, closed: !!room.closed, whiteboard: !!room.whiteboard_enabled, calc: !!room.calc_enabled, max_minutes: room.max_minutes, created_at: room.created_at });
+  return jsonRes({ participants: parts.results, signals: sigOut, chat: chats.results, strokes: strkOut, closed: !!room.closed, whiteboard: !!room.whiteboard_enabled, calc: !!room.calc_enabled, max_minutes: room.max_minutes, created_at: room.created_at });
 }
